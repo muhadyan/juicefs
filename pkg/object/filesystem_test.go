@@ -258,38 +258,26 @@ func testFileSystem(t *testing.T, s ObjectStorage) {
 			if chmodErr := ss.Chmod("x/", os.FileMode(0777)); chmodErr != nil {
 				t.Fatalf("chmod %o failed: %s", mode, chmodErr)
 			}
-			expectSuccess := false
+			if err != nil {
+				t.Fatalf("list failed: %s mode %o", err, mode)
+			}
+			expectedKeys = []string{"x/", "xy.txt", "xyz/", "xyz/xyz.txt"}
 			if _, ok := s.(*nfsStore); ok {
-				expectSuccess = true
+				expectedKeys = []string{"x/", "x/x.txt", "xy.txt", "xyz/", "xyz/xyz.txt"}
 			}
 			if _, ok := s.(*cifsStore); ok {
-				expectSuccess = true
+				expectedKeys = []string{"x/", "x/x.txt", "xy.txt", "xyz/", "xyz/xyz.txt"}
 			}
-			if mode == 0422 && strings.HasPrefix(s.String(), "gluster://") {
-				expectSuccess = true
+			if mode == 0422 {
+				if strings.HasPrefix(s.String(), "gluster://") {
+					expectedKeys = []string{"x/", "x/x.txt", "xy.txt", "xyz/", "xyz/xyz.txt"}
+				}
 			}
 			if strings.HasPrefix(s.String(), "file://") && (runtime.GOOS == "windows" || os.Geteuid() == 0) {
-				expectSuccess = true
-			}
-			if expectSuccess {
-				if err != nil {
-					t.Fatalf("list failed: %s mode %o", err, mode)
-				}
 				expectedKeys = []string{"x/", "x/x.txt", "xy.txt", "xyz/", "xyz/xyz.txt"}
-				if err = testKeysEqual(objs, expectedKeys); err != nil {
-					t.Fatalf("testKeysEqual fail: %s mode %o", err, mode)
-				}
-			} else if mode == 0422 && strings.HasPrefix(s.String(), "sftp://") {
-				// OpenSSH sftp-server omits entries it cannot lstat on a non-searchable dir without returning an error.
-				if err != nil {
-					t.Fatalf("list failed: %s mode %o", err, mode)
-				}
-				expectedKeys = []string{"x/", "xy.txt", "xyz/", "xyz/xyz.txt"}
-				if err = testKeysEqual(objs, expectedKeys); err != nil {
-					t.Fatalf("testKeysEqual fail: %s mode %o", err, mode)
-				}
-			} else if err == nil {
-				t.Fatalf("expected list error with mode %o, got nil", mode)
+			}
+			if err = testKeysEqual(objs, expectedKeys); err != nil {
+				t.Fatalf("testKeysEqual fail: %s mode %o", err, mode)
 			}
 		}
 	}

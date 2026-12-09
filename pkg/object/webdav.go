@@ -23,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path"
@@ -163,6 +164,9 @@ func (w *webdav) List(ctx context.Context, prefix, marker, token, delimiter stri
 	if err != nil {
 		if gowebdav.IsErrNotFound(err) {
 			return nil, false, "", nil
+		}
+		if gowebdav.IsErrCode(err, http.StatusForbidden) {
+			return nil, false, "", fmt.Errorf("%w: %w", os.ErrPermission, err)
 		}
 		return nil, false, "", err
 	}

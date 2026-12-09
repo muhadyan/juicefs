@@ -336,6 +336,19 @@ func (l *listThread) reset() {
 	l.hasMore = false
 }
 
+type onSkipPrefixKey struct{}
+
+// WithOnSkipPrefix returns a context that invokes fn whenever ListAllWithDelimiter
+// skips a subdirectory due to a permission error.
+func WithOnSkipPrefix(ctx context.Context, fn func(prefix string)) context.Context {
+	return context.WithValue(ctx, onSkipPrefixKey{}, fn)
+}
+
+func onSkipPrefix(ctx context.Context) func(string) {
+	fn, _ := ctx.Value(onSkipPrefixKey{}).(func(string))
+	return fn
+}
+
 func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, start, end string, followLink bool) (<-chan Object, error) {
 	marker := start
 	if start != "" && strings.HasPrefix(start, prefix) {
@@ -346,10 +359,13 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 	}
 	entries, _, _, err := store.List(ctx, prefix, marker, "", "/", 1e9, followLink)
 	if err != nil {
-		logger.Errorf("list %s: %s", prefix, err)
+		if !errors.Is(err, os.ErrPermission) {
+			logger.Errorf("list %s: %s", prefix, err)
+		}
 		return nil, err
 	}
 
+	onSkip := onSkipPrefix(ctx)
 	listed := make(chan Object, 10240)
 	var walk func(string, []Object) error
 	walk = func(prefix string, entries []Object) error {
@@ -397,12 +413,13 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 			if end != "" && key >= end {
 				return nil
 			}
-			if key >= start {
-				listed <- e
-			} else if !strings.HasPrefix(start, key) {
+			if !e.IsDir() || key == prefix {
+				if key >= start {
+					listed <- e
+				}
 				continue
 			}
-			if !e.IsDir() || key == prefix {
+			if key < start && !strings.HasPrefix(start, key) {
 				continue
 			}
 
@@ -412,6 +429,20 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 				t.cond.WaitWithTimeout(time.Millisecond * 10)
 			}
 			if t.err != nil {
+				if errors.Is(t.err, os.ErrPermission) {
+					logger.Warnf("skip %s: %s", key, t.err)
+					if onSkip != nil {
+						onSkip(key)
+					}
+					t.ready = false
+					t.cond.Signal()
+					t.reset()
+					t.Unlock()
+					if key >= start {
+						listed <- e
+					}
+					continue
+				}
 				err = t.err
 				t.Unlock()
 				if ctx.Err() == nil {
@@ -419,11 +450,20 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 				}
 				return err
 			}
+			skipped := false
 			for t.hasMore {
 				var more []Object
 				startAfter := t.entries[len(t.entries)-1].Key()
 				more, t.hasMore, t.nextToken, t.err = store.List(ctx, key, startAfter, t.nextToken, "/", 1e9, followLink)
 				if t.err != nil {
+					if errors.Is(t.err, os.ErrPermission) {
+						logger.Warnf("skip %s: %s", key, t.err)
+						if onSkip != nil {
+							onSkip(key)
+						}
+						skipped = true
+						break
+					}
 					err = t.err
 					t.Unlock()
 					if ctx.Err() == nil {
@@ -438,6 +478,13 @@ func ListAllWithDelimiter(ctx context.Context, store ObjectStorage, prefix, star
 			children := t.entries
 			t.reset()
 			t.Unlock()
+
+			if key >= start {
+				listed <- e
+			}
+			if skipped {
+				continue
+			}
 
 			err = walk(key, children)
 			if err != nil {

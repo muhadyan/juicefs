@@ -17,6 +17,7 @@ package sync
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
@@ -36,6 +37,7 @@ import (
 	"time"
 
 	"github.com/juicedata/juicefs/pkg/object"
+	"github.com/juicedata/juicefs/pkg/utils"
 	"github.com/juju/ratelimit"
 )
 
@@ -1586,5 +1588,230 @@ func TestCopyDataWithoutProgress(t *testing.T) {
 	settleGoroutines()
 	if leaked := runtime.NumGoroutine() - base; leaked > cycles/10 {
 		t.Fatalf("leaked %d goroutines after %d CopyData calls", leaked, cycles)
+	}
+}
+
+type permDenyListStore struct {
+	object.ObjectStorage
+	deny map[string]error
+}
+
+func (s *permDenyListStore) List(ctx context.Context, prefix, startAfter, token, delimiter string, limit int64, followLink bool) ([]object.Object, bool, string, error) {
+	if delimiter != "/" {
+		return nil, false, "", utils.ErrNotSUP
+	}
+	if err, ok := s.deny[prefix]; ok {
+		return nil, false, "", err
+	}
+	return s.ObjectStorage.List(ctx, prefix, startAfter, token, delimiter, limit, followLink)
+}
+
+func (s *permDenyListStore) ListAll(ctx context.Context, prefix, marker string, followLink bool) (<-chan object.Object, error) {
+	return nil, utils.ErrNotSUP
+}
+
+func TestSyncPermissionDeniedDir(t *testing.T) {
+	resetGlobals := func() {
+		srcDelayDelMu.Lock()
+		srcDelayDel = nil
+		srcDelayDelMu.Unlock()
+		dstDelayDelMu.Lock()
+		dstDelayDel = nil
+		dstDelayDelMu.Unlock()
+		failed = nil
+	}
+	defer resetGlobals()
+
+	setup := func(t *testing.T, deny map[string]error) (object.ObjectStorage, object.ObjectStorage) {
+		t.Helper()
+		resetGlobals()
+		srcDir := t.TempDir() + "/"
+		dstDir := t.TempDir() + "/"
+		srcBase, err := object.CreateStorage("file", srcDir, "", "", "")
+		if err != nil {
+			t.Fatalf("create src: %s", err)
+		}
+		dst, err := object.CreateStorage("file", dstDir, "", "", "")
+		if err != nil {
+			t.Fatalf("create dst: %s", err)
+		}
+		for _, k := range []string{"a.txt", "nested/ok.txt", "nested/secret/deep.txt", "secret/keep.txt", "z.txt"} {
+			if err := srcBase.Put(ctx, k, bytes.NewReader([]byte("src:"+k))); err != nil {
+				t.Fatalf("put src %s: %s", k, err)
+			}
+		}
+		for _, k := range []string{"extra.txt", "nested/extra2.txt", "nested/secret/deep.txt", "secret/keep.txt", "secret/sub/only_dst.txt"} {
+			if err := dst.Put(ctx, k, bytes.NewReader([]byte("dst:"+k))); err != nil {
+				t.Fatalf("put dst %s: %s", k, err)
+			}
+		}
+		return &permDenyListStore{ObjectStorage: srcBase, deny: deny}, dst
+	}
+
+	assertExists := func(t *testing.T, s object.ObjectStorage, key string, want bool) {
+		t.Helper()
+		_, err := s.Head(ctx, key)
+		if want && err != nil {
+			t.Fatalf("expected %s to exist, got err: %s", key, err)
+		}
+		if !want && !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be deleted, got err: %v", key, err)
+		}
+	}
+
+	cases := []struct {
+		name        string
+		listThreads int
+		listDepth   int
+		extSort     bool
+		dry         bool
+	}{
+		{name: "single-thread", listThreads: 1, listDepth: 1},
+		{name: "parallel-depth1", listThreads: 2, listDepth: 1},
+		{name: "parallel-depth2", listThreads: 2, listDepth: 2},
+		{name: "parallel-dry", listThreads: 2, listDepth: 1, dry: true},
+		{name: "external-sort", listThreads: 1, listDepth: 1, extSort: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src, dst := setup(t, map[string]error{
+				"secret/":        os.ErrPermission,
+				"nested/secret/": os.ErrPermission,
+			})
+			cfg := &Config{
+				Threads:     2,
+				ListThreads: tc.listThreads,
+				ListDepth:   tc.listDepth,
+				Dirs:        true,
+				DeleteDst:   true,
+				Dry:         tc.dry,
+				Limit:       -1,
+				MaxSize:     math.MaxInt64,
+			}
+			if tc.extSort {
+				cfg.ExternalSortDir = t.TempDir()
+			}
+			if err := Sync(src, dst, cfg); err != nil {
+				t.Fatalf("Sync failed: %s", err)
+			}
+			// Unreadable source subdirs must never cause destination files to be deleted.
+			assertExists(t, dst, "secret/keep.txt", true)
+			assertExists(t, dst, "secret/sub/only_dst.txt", true)
+			assertExists(t, dst, "nested/secret/deep.txt", true)
+			if !tc.dry {
+				// Readable files/deletions outside unreadable dirs still proceed normally.
+				assertExists(t, dst, "a.txt", true)
+				assertExists(t, dst, "nested/ok.txt", true)
+				assertExists(t, dst, "z.txt", true)
+				assertExists(t, dst, "extra.txt", false)
+				assertExists(t, dst, "nested/extra2.txt", false)
+			}
+		})
+	}
+
+	for _, threads := range []int{1, 2} {
+		t.Run(fmt.Sprintf("unreadable-root-threads-%d", threads), func(t *testing.T) {
+			src, dst := setup(t, map[string]error{"": os.ErrPermission})
+			cfg := &Config{
+				Threads:     2,
+				ListThreads: threads,
+				ListDepth:   1,
+				Dirs:        true,
+				DeleteDst:   true,
+				Limit:       -1,
+				MaxSize:     math.MaxInt64,
+			}
+			if err := Sync(src, dst, cfg); err != nil {
+				t.Fatalf("Sync failed: %s", err)
+			}
+			assertExists(t, dst, "extra.txt", true)
+			assertExists(t, dst, "secret/keep.txt", true)
+		})
+	}
+
+	t.Run("delete-src-dirs-skips-unreadable", func(t *testing.T) {
+		resetGlobals()
+		srcDir := t.TempDir() + "/"
+		dstDir := t.TempDir() + "/"
+		srcBase, err := object.CreateStorage("file", srcDir, "", "", "")
+		if err != nil {
+			t.Fatalf("create src: %s", err)
+		}
+		dst, err := object.CreateStorage("file", dstDir, "", "", "")
+		if err != nil {
+			t.Fatalf("create dst: %s", err)
+		}
+		// Make secret/ an empty directory so rmdir would succeed if it were wrongly queued for deletion.
+		for _, s := range []object.ObjectStorage{srcBase, dst} {
+			if err := s.Put(ctx, "ok.txt", bytes.NewReader([]byte("same"))); err != nil {
+				t.Fatalf("put ok.txt: %s", err)
+			}
+			if err := s.Put(ctx, "secret/", bytes.NewReader(nil)); err != nil {
+				t.Fatalf("put secret/: %s", err)
+			}
+		}
+		src := &permDenyListStore{ObjectStorage: srcBase, deny: map[string]error{"secret/": os.ErrPermission}}
+		cfg := &Config{
+			Start:       "a",
+			Threads:     2,
+			ListThreads: 1,
+			ListDepth:   1,
+			Dirs:        true,
+			DeleteSrc:   true,
+			Limit:       -1,
+			MaxSize:     math.MaxInt64,
+		}
+		if err := Sync(src, dst, cfg); err != nil {
+			t.Fatalf("Sync failed: %s", err)
+		}
+		assertExists(t, srcBase, "ok.txt", false)
+		assertExists(t, srcBase, "secret/", true)
+	})
+
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		t.Run("file-chmod-delete-dst", func(t *testing.T) {
+			resetGlobals()
+			srcDir := t.TempDir() + "/"
+			dstDir := t.TempDir() + "/"
+			src, err := object.CreateStorage("file", srcDir, "", "", "")
+			if err != nil {
+				t.Fatalf("create src: %s", err)
+			}
+			dst, err := object.CreateStorage("file", dstDir, "", "", "")
+			if err != nil {
+				t.Fatalf("create dst: %s", err)
+			}
+			for _, k := range []string{"a.txt", "secret/keep.txt"} {
+				if err := src.Put(ctx, k, bytes.NewReader([]byte("src"))); err != nil {
+					t.Fatalf("put src %s: %s", k, err)
+				}
+			}
+			for _, k := range []string{"extra.txt", "secret/keep.txt"} {
+				if err := dst.Put(ctx, k, bytes.NewReader([]byte("dst"))); err != nil {
+					t.Fatalf("put dst %s: %s", k, err)
+				}
+			}
+			if err := os.Chmod(srcDir+"secret", 0000); err != nil {
+				t.Fatalf("chmod: %s", err)
+			}
+			defer func() { _ = os.Chmod(srcDir+"secret", 0755) }()
+
+			cfg := &Config{
+				Threads:     2,
+				ListThreads: 1,
+				ListDepth:   1,
+				Dirs:        true,
+				DeleteDst:   true,
+				Limit:       -1,
+				MaxSize:     math.MaxInt64,
+			}
+			if err := Sync(src, dst, cfg); err != nil {
+				t.Fatalf("Sync failed: %s", err)
+			}
+			assertExists(t, dst, "a.txt", true)
+			assertExists(t, dst, "secret/keep.txt", true)
+			assertExists(t, dst, "extra.txt", false)
+		})
 	}
 }

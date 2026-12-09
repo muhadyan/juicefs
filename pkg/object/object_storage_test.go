@@ -1710,6 +1710,75 @@ func TestStorj(t *testing.T) { //skip mutate
 	testStorage(t, s)
 }
 
+type permErrStore struct {
+	ObjectStorage
+	listErrs map[string]error
+}
+
+func (s *permErrStore) List(ctx context.Context, prefix, startAfter, token, delimiter string, limit int64, followLink bool) ([]Object, bool, string, error) {
+	if delimiter != "/" {
+		return nil, false, "", notSupported
+	}
+	if err, ok := s.listErrs[prefix]; ok {
+		return nil, false, "", err
+	}
+	return s.ObjectStorage.List(ctx, prefix, startAfter, token, delimiter, limit, followLink)
+}
+
+func TestListAllWithDelimiterPermissionError(t *testing.T) {
+	dir := t.TempDir() + "/"
+	base, err := CreateStorage("file", dir, "", "", "")
+	if err != nil {
+		t.Fatalf("create file storage: %s", err)
+	}
+	for _, k := range []string{"a.txt", "secret/hidden.txt", "z.txt"} {
+		if err := base.Put(context.Background(), k, bytes.NewReader([]byte("data"))); err != nil {
+			t.Fatalf("put %s: %s", k, err)
+		}
+	}
+
+	t.Run("skip unreadable subdir and notify callback", func(t *testing.T) {
+		store := &permErrStore{
+			ObjectStorage: base,
+			listErrs:      map[string]error{"secret/": fmt.Errorf("%w: forbidden", os.ErrPermission)},
+		}
+		var skipped []string
+		ctx := WithOnSkipPrefix(context.Background(), func(p string) {
+			skipped = append(skipped, p)
+		})
+		objs, err := listAll(ctx, store, "", "", 100, true)
+		if err != nil {
+			t.Fatalf("listAll failed: %s", err)
+		}
+		if err := testKeysEqual(objs, []string{"", "a.txt", "secret/", "z.txt"}); err != nil {
+			t.Fatalf("unexpected keys: %s", err)
+		}
+		if len(skipped) != 1 || skipped[0] != "secret/" {
+			t.Fatalf("unexpected skipped prefixes: %v", skipped)
+		}
+	})
+
+	t.Run("return root permission error", func(t *testing.T) {
+		store := &permErrStore{
+			ObjectStorage: base,
+			listErrs:      map[string]error{"": os.ErrPermission},
+		}
+		if _, err := listAll(context.Background(), store, "", "", 100, true); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("expected permission error, got %v", err)
+		}
+	})
+
+	t.Run("fail on non-permission subdir error", func(t *testing.T) {
+		store := &permErrStore{
+			ObjectStorage: base,
+			listErrs:      map[string]error{"secret/": errors.New("io error")},
+		}
+		if _, err := listAll(context.Background(), store, "", "", 100, true); err == nil {
+			t.Fatalf("expected error on non-permission list failure")
+		}
+	})
+}
+
 func TestMain(m *testing.M) {
 	if envFile := os.Getenv("JUICEFS_ENV_FILE_FOR_TEST"); envFile != "" {
 		// schema: S3 AWS_ENDPOINT=xxxxx
